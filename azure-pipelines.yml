@@ -1,0 +1,173 @@
+trigger:
+- main
+
+variables:
+  acrName: acrcapstone1grp4dec13
+  acrLoginServer: acrcapstone1grp4dec13.azurecr.io
+  imageName: grp4-app
+  tag: $(Build.BuildId)
+  aksResourceGroup: rg-capstone1-grp4
+  aksClusterName: aks-capstone1-grp4
+
+stages:
+
+# ------------------------------------------------------
+# 1. BUILD
+# ------------------------------------------------------
+- stage: Build
+  displayName: Build and Push Image
+  jobs:
+  - job: BuildJob
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: DockerInstaller@0
+      displayName: Install Docker
+      inputs:
+        dockerVersion: 29.0.1
+
+    - task: Docker@2
+      displayName: Build and Push Image to ACR
+      inputs:
+        containerRegistry: 'acr-grp4-connection'
+        repository: '$(imageName)'
+        command: buildAndPush
+        Dockerfile: '**/Dockerfile'
+        tags: |
+          $(tag)
+
+# ------------------------------------------------------
+# 2. DEPLOY GREEN
+# ------------------------------------------------------
+- stage: DeployGreen
+  displayName: Deploy GREEN
+  dependsOn: Build
+  jobs:
+  - job: GreenDeploy
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: Deploy GREEN Version
+      inputs:
+        azureSubscription: 'aks-connection'
+        scriptType: ps
+        scriptLocation: inlineScript
+        inlineScript: |
+          az aks get-credentials -g $(aksResourceGroup) -n $(aksClusterName) --overwrite-existing
+
+          Write-Host "Updating GREEN deployment image..."
+          kubectl set image deployment/grp4-deployment-green grp4-container=$(acrLoginServer)/$(imageName):$(tag)
+
+          Write-Host "Waiting for GREEN rollout..."
+          kubectl rollout status deployment/grp4-deployment-green --timeout=5m
+
+# ------------------------------------------------------
+# 3. HEALTH CHECK GREEN
+# ------------------------------------------------------
+- stage: HealthCheck
+  displayName: Health Check GREEN
+  dependsOn: DeployGreen
+  jobs:
+  - job: CheckGreenJob
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: Check GREEN Health
+      inputs:
+        azureSubscription: 'aks-connection'
+        scriptType: ps
+        scriptLocation: inlineScript
+        inlineScript: |
+          az aks get-credentials -g $(aksResourceGroup) -n $(aksClusterName) --overwrite-existing
+
+          Write-Host "Checking GREEN pods..."
+          $pods = kubectl get pods -l app=grp4-app,version=green --no-headers
+
+          if ($pods -match "Running") {
+            Write-Host "GREEN is healthy"
+            exit 0
+          }
+          else {
+            Write-Host "GREEN is NOT healthy"
+            kubectl get pods -l app=grp4-app,version=green -o wide
+            kubectl describe deployment grp4-deployment-green
+            exit 1
+          }
+
+# ------------------------------------------------------
+# 4. SWITCH TRAFFIC TO GREEN
+# ------------------------------------------------------
+- stage: SwitchTraffic
+  displayName: Switch Traffic to GREEN
+  dependsOn: HealthCheck
+  condition: succeeded()
+  jobs:
+  - job: SwitchJob
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: Switch Service selector to GREEN
+      inputs:
+        azureSubscription: 'aks-connection'
+        scriptType: ps
+        scriptLocation: inlineScript
+        inlineScript: |
+          az aks get-credentials -g $(aksResourceGroup) -n $(aksClusterName) --overwrite-existing
+
+          # PowerShell-safe JSON escaping
+          kubectl patch service grp4-service --type=merge --patch-file patch-green.json
+
+
+          Write-Host "Traffic switched to GREEN"
+
+# ------------------------------------------------------
+# 5. SCALE DOWN BLUE
+# ------------------------------------------------------
+- stage: ScaleBlue
+  displayName: Scale BLUE to 0
+  dependsOn: SwitchTraffic
+  condition: succeeded()
+  jobs:
+  - job: ScaleBlueJob
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: Scale BLUE Deployment
+      inputs:
+        azureSubscription: 'aks-connection'
+        scriptType: ps
+        scriptLocation: inlineScript
+        inlineScript: |
+          az aks get-credentials -g $(aksResourceGroup) -n $(aksClusterName) --overwrite-existing
+          kubectl scale deployment grp4-deployment-blue --replicas=0
+
+# ------------------------------------------------------
+# 6. ROLLBACK BLUE IF GREEN FAILS
+# ------------------------------------------------------
+- stage: Rollback
+  displayName: Rollback to BLUE
+  dependsOn: HealthCheck
+  condition: failed()
+  jobs:
+  - job: RollbackJob
+    pool:
+      name: 'grp4-pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: Rollback Service selector to BLUE
+      inputs:
+        azureSubscription: 'aks-connection'
+        scriptType: ps
+        scriptLocation: inlineScript
+        inlineScript: |
+          az aks get-credentials -g $(aksResourceGroup) -n $(aksClusterName) --overwrite-existing
+
+          # PowerShell-safe JSON escaping
+          kubectl patch service grp4-service --type=merge --patch-file patch-blue.json
+
+          kubectl scale deployment grp4-deployment-blue --replicas=1
+          Write-Host "Rollback complete"

@@ -1,0 +1,8 @@
+{
+  "spec": {
+    "selector": {
+      "app": "grp4-app",
+      "version": "blue"
+    }
+  }
+}

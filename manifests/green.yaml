@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grp4-deployment-green
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grp4-app
+      version: green
+  template:
+    metadata:
+      labels:
+        app: grp4-app
+        version: green
+    spec:
+      containers:
+      - name: grp4-container
+        image: acrcapstone1grp4dec13.azurecr.io/grp4-app:$(Build.BuildId)
+        ports:
+        - containerPort: 5000
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 10
